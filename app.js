@@ -59,6 +59,9 @@ const S = {
   games: new Map(),   // id -> Spiel
   mine: new Map(),    // id -> "away" | "home"
   tipped: new Set(),  // "<id>_<spieler>"
+  rev: new Map(),     // "<id>_<spieler>" -> Version des Merkers (Admin-Änderungen)
+  admin: new Set(),   // "<id>_<spieler>" vom Admin nachgetragen
+  tippedReady: false,
   theirs: new Map(),  // id -> Tipp des anderen, erst nach Anpfiff
   at: new Map(),      // "<id>_<spieler>" -> Zeitpunkt des Tipps (für die Statistik)
   sync: { at: null, ok: null },
@@ -168,7 +171,8 @@ onAuthStateChanged(auth, async user => {
   clearTimeout(syncTimer);
   syncTimer = null;
   Object.assign(S, { user, me: null, games: new Map(), mine: new Map(), tipped: new Set(),
-    theirs: new Map(), at: new Map(), sync: { at: null, ok: null }, note: {} });
+    theirs: new Map(), at: new Map(), rev: new Map(), admin: new Set(), tippedReady: false,
+    sync: { at: null, ok: null }, note: {} });
   if (!user) return renderLogin();
   wrap.innerHTML = `<p class="meta pad">Lade …</p>`;
   unsub.push(onSnapshot(doc(db, "meta", "players"), snap => {
@@ -228,14 +232,29 @@ async function start() {
   unsub.push(onSnapshot(query(collection(db, "picks"), where("uid", "==", S.user.uid)), snap => {
     snap.docChanges().forEach(ch => {
       const d = ch.doc.data({ serverTimestamps: "estimate" });
+      const key = `${d.game}_${S.me}`;
+      if (ch.type === "removed") { S.mine.delete(+d.game); S.admin.delete(key); return; }
       S.mine.set(+d.game, d.choice);
-      if (d.at) S.at.set(`${d.game}_${S.me}`, d.at.toDate());
+      if (d.at) S.at.set(key, d.at.toDate());
+      d.admin ? S.admin.add(key) : S.admin.delete(key);
     });
     render();
   }, err => fail(err)));
 
   unsub.push(onSnapshot(collection(db, "tipped"), async snap => {
-    snap.docChanges().forEach(ch => S.tipped.add(ch.doc.id));
+    const o = other();
+    snap.docChanges().forEach(ch => {
+      const id = ch.doc.id, [gid, p] = id.split("_");
+      if (ch.type === "removed") {
+        S.tipped.delete(id); S.rev.delete(id);
+        if (p === o) { S.theirs.delete(+gid); S.admin.delete(id); }
+        return;
+      }
+      S.tipped.add(id);
+      S.rev.set(id, ch.doc.data().rev || 0);
+      if (ch.type === "modified" && p === o) S.theirs.delete(+gid);   // vom Admin geändert: neu laden
+    });
+    S.tippedReady = true;
     await reveal();
     render();
   }, err => fail(err)));
@@ -273,19 +292,24 @@ function loadCache() {
 function saveCache() {
   const o = other();
   const keep = [...S.theirs].filter(([id]) => !isBackfill(S.games.get(id) || {}))
-    .map(([id, c]) => [id, [c, S.at.get(`${id}_${o}`)?.getTime() || 0]]);
+    .map(([id, c]) => [id, [c, S.at.get(`${id}_${o}`)?.getTime() || 0, S.rev.get(`${id}_${o}`) || 0,
+      S.admin.has(`${id}_${o}`) ? 1 : 0]]);
   try { localStorage.setItem(cacheKey(), JSON.stringify(Object.fromEntries(keep))); } catch {}
 }
 let revealing = null, revealAgain = false;
 async function reveal() {
   if (revealing) { revealAgain = true; return revealing; }   // läuft schon: danach nochmal
   revealing = (async () => {
+    if (!S.tippedReady) return;          // erst wenn bekannt ist, wer getippt hat
     if (!S.theirs.size) {
       for (const [k, v] of Object.entries(loadCache())) {
         if (isBackfill(S.games.get(+k) || {})) continue;
         if (!Array.isArray(v) || !v[1]) continue;           // alte Einträge ohne Zeitpunkt neu holen
+        const key = `${k}_${other()}`;
+        if (!S.tipped.has(key) || (v[2] || 0) !== (S.rev.get(key) || 0)) continue;   // gelöscht oder geändert
         S.theirs.set(+k, v[0]);
-        S.at.set(`${k}_${other()}`, new Date(v[1]));
+        S.at.set(key, new Date(v[1]));
+        if (v[3]) S.admin.add(key);
       }
     }
     const o = other();
@@ -299,6 +323,7 @@ async function reveal() {
           if (snap.exists()) {
             S.theirs.set(g.id, snap.data().choice);
             if (snap.data().at) S.at.set(`${g.id}_${o}`, snap.data().at.toDate());
+            snap.data().admin ? S.admin.add(`${g.id}_${o}`) : S.admin.delete(`${g.id}_${o}`);
             got = true;
           }
         } catch { /* noch nicht freigegeben */ }
@@ -873,6 +898,67 @@ async function importZettel() {
   render();
 }
 
+// ------------------------------------------------------------------ Admin
+// Olaf darf Tipps für beide setzen oder löschen, auch nach Anpfiff (firestore.rules).
+async function adminSet(gid, p, choice) {
+  if (S.me !== "olaf" || !S.players[p]) return;
+  const key = `${gid}_${p}`;
+  delete S.note[gid];
+  try {
+    const b = writeBatch(db);
+    if (choice) {
+      b.set(doc(db, "picks", key), { game: String(gid), player: p, uid: S.players[p], choice,
+        at: serverTimestamp(), admin: true });
+      b.set(doc(db, "tipped", key), { game: String(gid), player: p, rev: Date.now() });
+    } else {
+      b.delete(doc(db, "picks", key));
+      b.delete(doc(db, "tipped", key));
+    }
+    await b.commit();
+    const map = p === S.me ? S.mine : S.theirs;
+    if (choice) { map.set(gid, choice); S.tipped.add(key); S.admin.add(key); }
+    else { map.delete(gid); S.tipped.delete(key); S.admin.delete(key); }
+    saveCache();
+    S.note[gid] = choice ? `✓ ${PLAYERS[p]}: ${S.games.get(gid)[choice]} gespeichert` : `✓ Tipp von ${PLAYERS[p]} gelöscht`;
+  } catch (e) {
+    S.note[gid] = `Nicht gespeichert (${e.code || e.message}). Sind die neuen Regeln veröffentlicht?`;
+  }
+  render();
+}
+
+function renderAdmin(week) {
+  const games = [...S.games.values()].filter(g => g.week === week && g.away && g.home)
+    .sort((a, b) => (a.kickoff || 0) - (b.kickoff || 0) || a.id - b.id);
+  const rows = games.map(g => {
+    const b = g.kickoff ? berlin(g.kickoff) : null;
+    const line = p => {
+      const c = p === S.me ? S.mine.get(g.id) : S.theirs.get(g.id);
+      const hidden = !c && p !== S.me && S.tipped.has(`${g.id}_${p}`);
+      const btn = side => `<button class="bf${c === side ? ` chosen by-${p}` : ""}" data-act="admin"
+        data-game="${g.id}" data-player="${p}" data-choice="${side}">${logo(g[side])}${esc(g[side])}</button>`;
+      return `<div class="bfline"><span class="bfname ${p}">${PLAYERS[p]}</span>${btn("away")}${btn("home")}
+        <button class="bfx" data-act="admin" data-game="${g.id}" data-player="${p}" title="Tipp löschen"
+          ${c || hidden ? "" : "disabled"}>✕</button></div>
+        ${hidden ? `<p class="meta bfhint">${PLAYERS[p]} hat getippt, der Tipp ist bis zum Anpfiff verdeckt. Setzen überschreibt ihn.</p>` : ""}`;
+    };
+    const state = g.winner ? `Ende · ${g.winner === "tie" ? "Unentschieden" : esc(g[g.winner])}`
+      : started(g) ? (g.detail || "läuft") : "offen";
+    const note = S.note[g.id] ? `<p class="meta rownote${S.note[g.id].startsWith("✓") ? " admnote" : ""}">${esc(S.note[g.id])}</p>` : "";
+    return `<li class="game bfgame">
+      <p class="bfhead"><span>${b ? `${b.wd} ${b.day} ${b.time}` : ""}</span> ${esc(g.away)} @ ${esc(g.home)}
+        <span class="bfwin">${state}</span></p>${line("anni")}${line("olaf")}${note}</li>`;
+  }).join("");
+  document.title = `Admin ${week <= 18 ? `Woche ${week}` : ""} - Tippspiel`;
+  paint(nav(week, "admin") + `
+    <section class="week">
+      <h2>Admin<span class="wsub">${week <= 18 ? `Woche ${week}` : (WEEKS.find(([k]) => k === week) || [, ""])[1]}</span></h2>
+      <p class="meta bfintro">Tipps für beide setzen oder löschen, auch nach Anpfiff. Nachgetragene Tipps
+        sind für beide mit ✎ markiert. Annis offene Tipps bleiben auch hier verdeckt.</p>
+      <ul class="games">${rows}</ul>
+      <p class="meta helplink"><a href="#woche=${week}">← zurück zur Spielwoche</a></p>
+    </section>`);
+}
+
 // Beim Öffnen der Nachtrage-Seite die Papiertipps des anderen frisch holen.
 async function refreshBackfill() {
   const o = other();
@@ -894,6 +980,15 @@ async function patchGame(gid, patch) {
   }
 }
 
+// Versteckter Admin-Zugang: fünfmal schnell auf „Tippspiel“ tippen (nur Olaf)
+let brandTaps = [];
+document.addEventListener("click", e => {
+  if (!e.target.closest(".brand") || S.me !== "olaf") return;
+  const t = Date.now();
+  brandTaps = brandTaps.filter(x => t - x < 2500).concat(t);
+  if (brandTaps.length >= 5) { brandTaps = []; e.preventDefault(); location.hash = "#admin"; }
+}, true);
+
 document.addEventListener("click", e => {
   const b = e.target.closest("[data-act]");
   if (!b || b.disabled || b.tagName === "FORM") return;
@@ -907,6 +1002,7 @@ document.addEventListener("click", e => {
   else if (act === "winner") patchGame(gid, { winner: b.dataset.choice });
   else if (act === "backfill") backfill(gid, b.dataset.player, b.dataset.choice);
   else if (act === "zettel") importZettel();
+  else if (act === "admin") adminSet(gid, b.dataset.player, b.dataset.choice || null);
   else if (act === "sync") hardRefresh();
   else if (act === "ics") downloadIcs();
   else if (act === "intro-done") {
@@ -999,7 +1095,7 @@ function renderClaim(err = "") {
 const WEEK_SHORT = { 19: "WC", 20: "DIV", 21: "CONF", 22: "SB" };
 
 // Kopfzeile plus Wochenleiste. week = angezeigte Woche (null auf Tabelle/Statistik).
-function nav(week) {
+function nav(week, base = "woche") {
   const cur = currentWeek();
   const sc = scores();
   const pills = WEEKS.map(([w, l]) => {
@@ -1009,7 +1105,7 @@ function nav(week) {
     if (w === week) cls.push("sel");
     if (r.done) cls.push(r.a > r.o ? "won-anni" : r.o > r.a ? "won-olaf" : "won-tie");
     else if (w < cur) cls.push("past");
-    return `<a class="${cls.join(" ")}" href="#woche=${w}" aria-label="${l}${w === cur ? ", aktuelle Woche" : ""}"
+    return `<a class="${cls.join(" ")}" href="#${base}=${w}" aria-label="${l}${w === cur ? ", aktuelle Woche" : ""}"
       ${w === week ? 'aria-current="page"' : ""}>${w === cur ? '<span class="now">jetzt</span>' : ""}${WEEK_SHORT[w] || w}</a>`;
   }).join("");
   return `
@@ -1097,6 +1193,7 @@ function render() {
     else if (h === "#tabelle") renderTable();
     else if (h.startsWith("#nachtragen") && backfillOpen()) renderBackfill(+(h.match(/nachtragen=(\d+)/) || [])[1]);
     else if (h === "#statistik") renderStats();
+    else if (h.startsWith("#admin") && S.me === "olaf") renderAdmin(+(h.match(/admin=(\d+)/) || [])[1] || currentWeek());
     else renderWeek(+(h.match(/woche=(\d+)/) || [])[1] || currentWeek());
     centerWeek();
   });
@@ -1216,7 +1313,8 @@ function chip(who, g, live) {
   }
   if (!choice) return `<span class="chip ${who} hid">${name} getippt</span>`;
   const mark = g.winner ? (choice === g.winner ? " ok" : " no") : "";
-  return `<span class="chip ${who}${mark}">${name} ${esc(g[choice])}</span>`;
+  const adm = S.admin.has(`${g.id}_${who}`) ? `<i class="adm" title="nachgetragen">✎</i>` : "";
+  return `<span class="chip ${who}${mark}">${name} ${esc(g[choice])}${adm}</span>`;
 }
 
 function gameRow(g, time) {

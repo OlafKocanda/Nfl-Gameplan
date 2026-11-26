@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { after, before, beforeEach, test } from "node:test";
 import { assertFails, assertSucceeds, initializeTestEnvironment } from "@firebase/rules-unit-testing";
-import { doc, getDoc, getDocs, collection, query, setDoc, updateDoc, where, Timestamp } from "firebase/firestore";
+import { doc, getDoc, getDocs, collection, query, setDoc, updateDoc, deleteDoc, where, Timestamp } from "firebase/firestore";
 
 let env;
 const H = 3600e3;
@@ -50,7 +50,7 @@ test("nicht für den anderen tippen", async () => {
   await assertFails(setDoc(doc(as("uO"), "picks/1_anni"), pick("1", "anni", "uO")));
   await assertFails(setDoc(doc(as("uO"), "picks/1_olaf"), pick("1", "olaf", "uA")));
   await assertFails(setDoc(doc(as("uX"), "picks/1_olaf"), pick("1", "olaf", "uX")));
-  await assertFails(setDoc(doc(as("uO"), "tipped/1_anni"), { game: "1", player: "anni" }));
+  await assertFails(setDoc(doc(as("uA"), "tipped/1_olaf"), { game: "1", player: "olaf" }));   // Olaf ist Admin, Anni nicht
 });
 
 test("fremder Tipp erst nach Anpfiff lesbar", async () => {
@@ -105,9 +105,25 @@ test("Papiertipps nachtragen: alte Spiele, auch für den anderen", async () => {
   const check = ok ? assertSucceeds : assertFails;
   await check(setDoc(doc(as("uO"), "picks/5_anni"), pick("5", "anni", "uA", "away")));
   await check(setDoc(doc(as("uO"), "picks/5_olaf"), pick("5", "olaf", "uO", "home")));
-  await check(setDoc(doc(as("uO"), "tipped/5_anni"), { game: "5", player: "anni" }));
+  await check(setDoc(doc(as("uA"), "tipped/5_olaf"), { game: "5", player: "olaf" }));
   // falsche uid, Fremde und neuere Spiele bleiben gesperrt
   await assertFails(setDoc(doc(as("uO"), "picks/5_anni"), pick("5", "anni", "uO", "away")));
   await assertFails(setDoc(doc(as("uX"), "picks/5_olaf"), pick("5", "olaf", "uX", "home")));
   await assertFails(setDoc(doc(as("uO"), "picks/2_olaf"), pick("2", "olaf", "uO")));
+});
+
+test("Admin (Olaf) darf nach Anpfiff für beide nachtragen und löschen", async () => {
+  const adminPick = (g, p, uid, choice) => ({ ...pick(g, p, uid, choice), admin: true });
+  await assertSucceeds(setDoc(doc(as("uO"), "picks/2_anni"), adminPick("2", "anni", "uA", "away")));
+  await assertSucceeds(setDoc(doc(as("uO"), "picks/2_olaf"), adminPick("2", "olaf", "uO", "home")));
+  await assertSucceeds(setDoc(doc(as("uO"), "tipped/2_anni"), { game: "2", player: "anni", rev: 1 }));
+  await assertSucceeds(deleteDoc(doc(as("uO"), "picks/2_olaf")));
+  await assertSucceeds(deleteDoc(doc(as("uO"), "tipped/2_anni")));
+  // ohne admin-Markierung, mit falscher uid oder als Anni: nein
+  await assertFails(setDoc(doc(as("uO"), "picks/2_anni"), pick("2", "anni", "uA", "away")));
+  await assertFails(setDoc(doc(as("uO"), "picks/2_anni"), adminPick("2", "anni", "uO", "away")));
+  await assertFails(setDoc(doc(as("uA"), "picks/2_olaf"), adminPick("2", "olaf", "uO", "away")));
+  await assertFails(deleteDoc(doc(as("uA"), "picks/2_anni")));
+  // Annis offener Tipp bleibt auch für den Admin unlesbar
+  await assertFails(getDoc(doc(as("uO"), "picks/1_anni")));
 });

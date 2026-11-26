@@ -90,6 +90,14 @@ Anni und Olaf öffnen die Seite, melden sich mit Google an und wählen
 einmal ihren Namen. Beim allerersten Start schreibt die App den Spielplan
 in die Datenbank und holt die bisherigen Ergebnisse von ESPN.
 
+## Admin
+
+Olaf kann Tipps für beide nachtragen, ändern oder löschen, auch nach dem
+Anpfiff: fünfmal schnell auf „🏈 Tippspiel“ oben links tippen. Solche Tipps
+sind für beide mit ✎ markiert. Annis offene Tipps bleiben auch dort
+verdeckt. Erlaubt ist das nur Olafs Konto, das prüfen die Regeln in
+`firestore.rules`.
+
 ## Live-Ergebnisse
 
 Die Seite fragt die öffentliche Scoreboard-Schnittstelle von ESPN direkt

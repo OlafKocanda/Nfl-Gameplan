@@ -67,6 +67,11 @@ Zeiten als Firestore-Timestamp (UTC), Anzeige in `Europe/Berlin` über `Intl`.
    (`isBackfill()` in den Regeln, `BACKFILL_BEFORE`/`BACKFILL_UNTIL` in
    app.js, Seite `#nachtragen`). Danach greift die Ausnahme von selbst nicht
    mehr; Regeln und Seite können dann raus.
+   Zweite Ausnahme: Admin. Olaf (`isAdmin()` = `isPlayer('olaf')`) darf Tipps
+   für beide setzen oder löschen, auch nach Anpfiff; solche Tipps tragen
+   `admin: true`, die Merker in `tipped` ein `rev`, damit andere Geräte neu
+   laden. Lesen bleibt auch für den Admin erst nach Anpfiff erlaubt. Seite
+   `#admin` (fünfmal auf „Tippspiel“ tippen), nachgetragene Tipps zeigen ✎.
 3. Ein Punkt pro richtigem Sieger. Unentschieden gibt niemandem einen Punkt.
 4. Jede sichtbare Zeichenkette ist deutsch.
 

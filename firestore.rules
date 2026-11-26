@@ -14,6 +14,9 @@ rules_version = '2';
 //    Einzige Ausnahme: Papiertipps für die Spiele vor dem Start der App
 //    (Anpfiff vor dem 3.10.2026) lassen sich bis zum 18.10.2026 nachtragen,
 //    auch für den anderen.
+//    Und: Olaf als Admin darf Tipps für beide setzen oder löschen, auch nach
+//    Anpfiff. Solche Tipps tragen admin: true und werden in der App markiert.
+//    Lesen darf auch der Admin fremde Tipps erst nach Anpfiff.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -37,6 +40,10 @@ service cloud.firestore {
       return g.get('winner', null) == null
         && !(g.get('status', null) in ['in', 'post'])
         && (g.get('kickoff', null) == null || request.time < g.kickoff);
+    }
+
+    function isAdmin() {
+      return isPlayer('olaf');
     }
 
     // Papiertipps: Spiele vor dem Start der App, nachtragbar bis 18.10.
@@ -96,7 +103,14 @@ service cloud.firestore {
         && request.resource.data.choice in ['away', 'home']
         && request.resource.data.keys().hasOnly(['game', 'player', 'uid', 'choice', 'at'])
         && isBackfill(game(request.resource.data.game));
-      allow delete: if false;
+      allow create, update: if isAdmin()
+        && request.resource.data.player in ['anni', 'olaf']
+        && pid == request.resource.data.game + '_' + request.resource.data.player
+        && request.resource.data.uid == players().get(request.resource.data.player, '')
+        && request.resource.data.choice in ['away', 'home']
+        && request.resource.data.keys().hasOnly(['game', 'player', 'uid', 'choice', 'at', 'admin'])
+        && request.resource.data.admin == true;
+      allow delete: if isAdmin();
     }
 
     match /tipped/{tid} {
@@ -110,7 +124,12 @@ service cloud.firestore {
         && tid == request.resource.data.game + '_' + request.resource.data.player
         && request.resource.data.keys().hasOnly(['game', 'player'])
         && isBackfill(game(request.resource.data.game));
-      allow delete: if false;
+      // Admin: rev zählt hoch, damit andere Geräte den geänderten Tipp neu laden
+      allow create, update: if isAdmin()
+        && request.resource.data.player in ['anni', 'olaf']
+        && tid == request.resource.data.game + '_' + request.resource.data.player
+        && request.resource.data.keys().hasOnly(['game', 'player', 'rev']);
+      allow delete: if isAdmin();
     }
   }
 }
